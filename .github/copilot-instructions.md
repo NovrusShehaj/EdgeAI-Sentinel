@@ -18,10 +18,11 @@ Run commands from the repository root. Many paths in the training config, genera
 ```bash
 python -m venv .venv
 source .venv/bin/activate
-pip install -r requirements.txt
+pip install -e '.[dev]'
+# or: pip install -r requirements-dev.txt
 ```
 
-The normal development environment installs CPU ONNX Runtime. Uncomment/use `onnxruntime-gpu` only on hosts configured for CUDA. Training and GPU benchmarks additionally depend on the PyTorch/Ultralytics stack and a suitable GPU for practical runtimes.
+The development environment installs CPU ONNX Runtime. There is no GPU extra in the requirements files; `onnxruntime-gpu` is not listed anywhere. Training and GPU benchmarks additionally depend on the PyTorch/Ultralytics stack (`pip install -e '.[train]'` or `requirements-train.txt`) and a suitable GPU for practical runtimes.
 
 ## Build, test, lint, and benchmark commands
 
@@ -41,11 +42,11 @@ pytest tests/test_inference.py::TestONNXInferenceEngine::test_preprocess_output_
 The CI definition uses these quality checks:
 
 ```bash
-ruff check .
-black --check --diff .
+ruff check edge training tests scripts benchmarks
+black --check --diff edge training tests scripts
 ```
 
-Use `black .` only when intentionally applying formatting changes. The repository’s CI workflow is stored at `docs/.github/workflows/ci_cd.yml`; it describes lint, test, CPU benchmark, container build/push, and protected-main Ansible deployment stages.
+Use `black .` only when intentionally applying formatting changes. CI lives in `.github/workflows/ci.yml` (lint, tests, dependency/secret scans, container build, optional CPU benchmark on `workflow_dispatch`) and `.github/workflows/deploy.yml` (manual one-device deploy to the `production` environment).
 
 CPU/edge benchmark (works without a real checkpoint because the script can generate a dummy ONNX model):
 
@@ -72,7 +73,7 @@ Training is configured in `configs/train_config.yaml`; CLI values override the c
 python training/train.py --config configs/train_config.yaml --epochs 50
 ```
 
-The training script writes Ultralytics runs under `runs/train/` and expects the best checkpoint at the selected run’s `weights/best.pt`. Export it for edge use:
+The training script writes Ultralytics runs under `runs/` (a relative `logging.save_dir` is resolved beneath Ultralytics' `runs_dir`, so committed artifacts land at `runs/detect/runs/train/<name>/`) and expects the best checkpoint at the selected run's `weights/best.pt`. Export it for edge use:
 
 ```bash
 python training/export.py \
@@ -87,7 +88,7 @@ Keep the dataset in YOLO layout (`images/` and `labels/` beneath `data/train` an
 
 - The inference engine owns a single ONNX Runtime session and serializes frame-id updates with a lock; reuse the engine rather than creating one per request.
 - Coordinate handling assumes OpenCV BGR input and letterbox preprocessing. Changes to preprocessing must be matched by postprocessing scale/padding recovery.
-- API defaults are defined by `MODEL_PATH`, `CLASS_NAMES`, `CONF_THRESHOLD`, `IOU_THRESHOLD`, `NUM_THREADS`, and `PORT`. The API intentionally starts in a degraded state when the model is absent; `/infer` and `/info` then return `503`.
+- API defaults are defined by `MODEL_PATH`, `CLASS_NAMES`, `CONF_THRESHOLD`, `IOU_THRESHOLD`, `NUM_THREADS`, and `INFER_TIMEOUT_S`. The API intentionally starts in a degraded state when the model is absent; `/infer` and `/info` then return `503`. There is no `PORT` environment variable; the uvicorn port is fixed at 8080 in the container command.
 - `/infer` accepts only JPEG, PNG, or BMP uploads and returns Pydantic-validated detection data. Preserve this response contract when changing inference internals.
 - `models/best.onnx` is the runtime artifact expected by the Docker image and deployment manifests. TensorRT engines are device-specific and must be built on the target NVIDIA device.
 - The Docker image runs as the non-root `sentinel` user and exposes port `8080`; keep model storage read-only when deploying through Ansible or Kubernetes.
