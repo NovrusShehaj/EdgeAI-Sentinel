@@ -82,6 +82,16 @@ def test_infer_rejects_invalid_token(api_client):
     assert response.status_code == 401
 
 
+def test_tokens_match_rejects_length_mismatch():
+    from edge.api import _tokens_match
+
+    assert _tokens_match("test-api-token", "test-api-token")
+    assert not _tokens_match("wrong-token", "test-api-token")
+    assert not _tokens_match("short", "test-api-token")
+    assert not _tokens_match(None, "test-api-token")
+    assert not _tokens_match("test-api-token", "")
+
+
 def test_infer_with_valid_token(api_client, api_token):
     response = api_client.post(
         "/infer",
