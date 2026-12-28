@@ -59,6 +59,7 @@ include = ["edge*", "training*", "benchmarks*", "scripts*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["."]
 markers = [
   "training: tests that need the training extra (torch/ultralytics)",
 ]
