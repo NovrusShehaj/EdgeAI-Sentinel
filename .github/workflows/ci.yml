@@ -76,14 +76,6 @@ jobs:
         env:
           PIP_CONSTRAINT: constraints-edge.txt
         run: pip-audit -r requirements-edge.txt --strict --progress-spinner off
-      - name: OSV scanner
-        uses: google/osv-scanner-action/osv-scanner-action@v2.8.1
-        with:
-          scan-args: |-
-            --lockfile=constraints-edge.txt
-            --recursive
-            ./
-        continue-on-error: true
       - name: Secret scan
         run: |
           docker run --rm -v "$PWD:/repo:ro" zricethezav/gitleaks:v8.21.2 \
