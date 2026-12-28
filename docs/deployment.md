@@ -20,6 +20,18 @@ Canonical local name: `sentinel-edge`. Pin `sentinel-edge:<git-sha>` for rollbac
 
 The playbook installs Docker from distro packages, does not add `sentinel` to the Docker group, keeps SSH host-key checking enabled, uses `/live` for the container health check, and asserts `/ready` plus `model_loaded`. The model bind is `/opt/sentinel/models:/app/models:ro,z`, matching Compose: `:ro` stays read-only and `:z` is Docker's shared SELinux relabel so Fedora/RHEL can read the host models directory. Docker ignores `:z` when SELinux is not enabled.
 
+The pre-task asserts (architecture and `API_TOKEN`) are tagged `always`, so they run even under `--tags deploy,verify` and fail closed on a missing token.
+
+## GitHub Actions deploy
+
+`.github/workflows/deploy.yml` is `workflow_dispatch` only and targets the `production` environment. It requires three environment (or repository) secrets:
+
+- `API_TOKEN` — token required by `/infer` on the deployed container
+- `EDGE_SSH_KEY` — private key for the device's SSH account
+- `EDGE_KNOWN_HOSTS` — host key line(s) for the device, produced with `ssh-keyscan -t ed25519,rsa <edge-host-ip>`
+
+The job fails fast when any secret is missing. `ANSIBLE_HOST_KEY_CHECKING` stays on and `StrictHostKeyChecking=yes` is passed explicitly, so an unknown or changed host key aborts the deploy instead of silently trusting it.
+
 ## Kubernetes
 
 - Models: hostPath `/opt/sentinel/models`

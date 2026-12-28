@@ -31,11 +31,13 @@
       ansible.builtin.assert:
         that: ansible_architecture in ["aarch64", "x86_64"]
         msg: "Unsupported architecture: {{ ansible_architecture }}"
+      tags: [always]
 
     - name: Require API token for deployment
       ansible.builtin.assert:
         that: api_token | length > 0
         msg: "Set API_TOKEN in the environment before deploying"
+      tags: [always]
 
     - name: Print deployment target info
       ansible.builtin.debug:
@@ -173,7 +175,6 @@
           NUM_THREADS: "{{ num_threads }}"
           INFER_TIMEOUT_S: "{{ infer_timeout_s }}"
           API_TOKEN: "{{ api_token }}"
-          PORT: "8080"
         healthcheck:
           test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/live')"]
           interval: 30s
