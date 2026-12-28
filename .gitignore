@@ -47,6 +47,7 @@ data/**/*.bmp
 runs/
 wandb/
 ultralytics/
+data/**/*.cache
 
 # Local Cursor session overrides (do not commit permission relaxations)
 .cursor/cli.json
