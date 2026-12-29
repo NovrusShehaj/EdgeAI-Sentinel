@@ -10,7 +10,12 @@ import pytest
 from prometheus_client import generate_latest
 
 from edge.demo_model import write_yolo_constant_onnx
-from edge.inference import InferenceTimeout, ONNXInferenceEngine
+from edge.inference import (
+    InferenceTimeout,
+    LetterboxTransform,
+    ONNXInferenceEngine,
+    decode_yolo_output,
+)
 
 
 class TestONNXInferenceEngine:
@@ -208,6 +213,72 @@ class TestDemoOnnxFixture:
         result = engine.infer(np.zeros((640, 640, 3), dtype=np.uint8))
         assert result.detections[0].class_name == "object"
         assert result.detections[0].x1 == pytest.approx(270.0, abs=0.5)
+
+
+class TestDecodeYoloOutput:
+    @staticmethod
+    def _identity_letterbox() -> LetterboxTransform:
+        return LetterboxTransform(
+            scale=1.0,
+            pad_x=0.0,
+            pad_y=0.0,
+            orig_w=640,
+            orig_h=640,
+            new_w=640,
+            new_h=640,
+            target=640,
+        )
+
+    @staticmethod
+    def _channel_first_output() -> np.ndarray:
+        preds = np.zeros((5, 100), dtype=np.float32)
+        preds[:4, 0] = [320.0, 320.0, 100.0, 80.0]
+        preds[4, 0] = 0.93
+        return preds[None, :, :]
+
+    def test_channel_first_layout_decodes_box(self):
+        detections = decode_yolo_output(
+            self._channel_first_output(),
+            self._identity_letterbox(),
+            class_names=["object"],
+            conf_threshold=0.1,
+            iou_threshold=0.45,
+        )
+        assert len(detections) == 1
+        assert detections[0].class_name == "object"
+        assert detections[0].x1 == pytest.approx(270.0, abs=0.5)
+        assert detections[0].y1 == pytest.approx(280.0, abs=0.5)
+        assert detections[0].x2 == pytest.approx(370.0, abs=0.5)
+        assert detections[0].y2 == pytest.approx(360.0, abs=0.5)
+        assert detections[0].confidence == pytest.approx(0.93, abs=0.01)
+
+    def test_transposed_layout_decodes_like_channel_first(self):
+        channel_first = self._channel_first_output()
+        transposed = np.ascontiguousarray(channel_first.transpose(0, 2, 1))
+        assert transposed.shape == (1, 100, 5)
+
+        expected = decode_yolo_output(
+            channel_first,
+            self._identity_letterbox(),
+            class_names=["object"],
+            conf_threshold=0.1,
+            iou_threshold=0.45,
+        )
+        actual = decode_yolo_output(
+            transposed,
+            self._identity_letterbox(),
+            class_names=["object"],
+            conf_threshold=0.1,
+            iou_threshold=0.45,
+        )
+        assert len(expected) == 1
+        assert len(actual) == 1
+        assert actual[0].class_id == expected[0].class_id == 0
+        assert actual[0].class_name == expected[0].class_name
+        assert actual[0].confidence == pytest.approx(expected[0].confidence)
+        assert (actual[0].x1, actual[0].y1, actual[0].x2, actual[0].y2) == pytest.approx(
+            (expected[0].x1, expected[0].y1, expected[0].x2, expected[0].y2)
+        )
 
 
 class TestEdgeBenchmark:

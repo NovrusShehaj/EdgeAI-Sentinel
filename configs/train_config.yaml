@@ -13,7 +13,6 @@ dataset:
   #path: ../data                     # Root of your dataset directory
   train: ../data/train/images
   val: ../data/val/images
-  test: ../data/test/images
   classes:
     - object
     #- person
@@ -44,16 +43,6 @@ augmentation:
   fliplr: 0.5
   mosaic: 1.0
   mixup: 0.0
-
-export:
-  formats:
-    - onnx
-    - torchscript
-  onnx:
-    opset: 17
-    simplify: true
-    dynamic: false               # Static shapes for edge deployment
-  output_dir: models/
 
 logging:
   project: edgeai-sentinel

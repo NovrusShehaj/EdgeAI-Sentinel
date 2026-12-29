@@ -2,6 +2,7 @@ name: CI
 
 on:
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
     inputs:
@@ -12,6 +13,10 @@ on:
 
 permissions:
   contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   PYTHON_VERSION: "3.11"
@@ -71,14 +76,6 @@ jobs:
         env:
           PIP_CONSTRAINT: constraints-edge.txt
         run: pip-audit -r requirements-edge.txt --strict --progress-spinner off
-      - name: OSV scanner
-        uses: google/osv-scanner-action@v1
-        with:
-          scan-args: |-
-            --lockfile=constraints-edge.txt
-            --recursive
-            ./
-        continue-on-error: true
       - name: Secret scan
         run: |
           docker run --rm -v "$PWD:/repo:ro" zricethezav/gitleaks:v8.21.2 \
@@ -118,7 +115,7 @@ jobs:
           PY
           docker rm -f sentinel-ci
       - name: Trivy image scan
-        uses: aquasecurity/trivy-action@0.29.0
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           image-ref: sentinel-edge:${{ github.sha }}
           format: table

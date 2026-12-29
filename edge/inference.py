@@ -144,13 +144,22 @@ def decode_yolo_output(
     conf_threshold: float,
     iou_threshold: float,
 ) -> list[Detection]:
-    """Convert a YOLOv8 [1, 4+nc, anchors] tensor into clipped image-space boxes."""
+    """Convert a YOLOv8 [1, 4+nc, anchors] tensor into clipped image-space boxes.
+
+    Accepts both the standard channel-first layout [batch, 4+nc, anchors]
+    and the transposed layout [batch, anchors, 4+nc] produced by some exports.
+    """
     if raw_output.ndim == 3:
         predictions = raw_output[0]
     else:
         predictions = raw_output
 
-    if predictions.shape[0] < 5 and predictions.shape[-1] >= 5:
+    expected_channels = 4 + len(class_names)
+    if (
+        predictions.ndim == 2
+        and predictions.shape[0] != expected_channels
+        and predictions.shape[-1] == expected_channels
+    ):
         predictions = predictions.T
 
     boxes = predictions[:4].T

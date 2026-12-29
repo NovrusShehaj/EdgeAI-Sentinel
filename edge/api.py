@@ -94,12 +94,9 @@ def metrics_cidrs() -> list[str]:
 def _tokens_match(provided: Optional[str], expected: str) -> bool:
     if not provided or not expected:
         return False
-    provided_bytes = provided.encode("utf-8")
-    expected_bytes = expected.encode("utf-8")
-    if len(provided_bytes) != len(expected_bytes):
-        secrets.compare_digest(expected_bytes, expected_bytes)
-        return False
-    return secrets.compare_digest(provided_bytes, expected_bytes)
+    # compare_digest is constant-time for equal-length inputs and returns
+    # False for unequal lengths, so length never leaks token contents.
+    return secrets.compare_digest(provided.encode("utf-8"), expected.encode("utf-8"))
 
 
 def _extract_bearer(authorization: Optional[str]) -> Optional[str]:

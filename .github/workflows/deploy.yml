@@ -15,6 +15,7 @@ permissions:
 
 env:
   PYTHON_VERSION: "3.11"
+  INVENTORY_PATH: ${{ inputs.inventory_path }}
 
 jobs:
   deploy:
@@ -27,29 +28,55 @@ jobs:
         with:
           python-version: ${{ env.PYTHON_VERSION }}
       - name: Install Ansible
-        run: pip install ansible
+        run: pip install "ansible==11.5.0"
       - name: Require populated inventory
         run: |
-          if [ ! -f "${{ inputs.inventory_path }}" ]; then
-            echo "Inventory ${{ inputs.inventory_path }} is not present. Store real hosts outside Git."
+          if [ ! -f "$INVENTORY_PATH" ]; then
+            echo "Inventory $INVENTORY_PATH is not present. Store real hosts outside Git."
             exit 1
           fi
-          if ! grep -Eq 'ansible_host=' "${{ inputs.inventory_path }}"; then
+          if ! grep -Eq 'ansible_host=' "$INVENTORY_PATH"; then
             echo "Inventory has no ansible_host entries."
             exit 1
           fi
-      - name: Configure SSH key
+      - name: Configure SSH client and require secrets
+        env:
+          API_TOKEN: ${{ secrets.API_TOKEN }}
+          EDGE_SSH_KEY: ${{ secrets.EDGE_SSH_KEY }}
+          EDGE_KNOWN_HOSTS: ${{ secrets.EDGE_KNOWN_HOSTS }}
         run: |
+          missing=0
+          if [ -z "$API_TOKEN" ]; then
+            echo "Secret API_TOKEN is not set on the production environment."
+            missing=1
+          fi
+          if [ -z "$EDGE_SSH_KEY" ]; then
+            echo "Secret EDGE_SSH_KEY is not set on the production environment."
+            missing=1
+          fi
+          if [ -z "$EDGE_KNOWN_HOSTS" ]; then
+            echo "Secret EDGE_KNOWN_HOSTS is not set on the production environment."
+            echo "Seed it with: ssh-keyscan -t ed25519,rsa <edge-host-ip>"
+            missing=1
+          fi
+          if [ "$missing" -ne 0 ]; then
+            exit 1
+          fi
           mkdir -p ~/.ssh
-          echo "${{ secrets.EDGE_SSH_KEY }}" > ~/.ssh/edge_key
+          chmod 700 ~/.ssh
+          printf '%s\n' "$EDGE_SSH_KEY" > ~/.ssh/edge_key
           chmod 600 ~/.ssh/edge_key
+          printf '%s\n' "$EDGE_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/known_hosts
       - name: Deploy with host-key checking enabled
         env:
           API_TOKEN: ${{ secrets.API_TOKEN }}
           SENTINEL_IMAGE: sentinel-edge:${{ inputs.image_tag }}
+          ANSIBLE_HOST_KEY_CHECKING: "True"
         run: |
           ansible-playbook \
             orchestration/ansible/deploy_edge.yml \
-            -i "${{ inputs.inventory_path }}" \
+            -i "$INVENTORY_PATH" \
             --private-key ~/.ssh/edge_key \
+            --ssh-common-args="-o StrictHostKeyChecking=yes -o UserKnownHostsFile=$HOME/.ssh/known_hosts" \
             --tags deploy,verify
