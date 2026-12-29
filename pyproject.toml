@@ -28,11 +28,11 @@ edge = [
 ]
 train = [
   "edgeai-sentinel[edge]",
-  "torch==2.2.2",
-  "torchvision==0.17.2",
+  "torch==2.13.0",
+  "torchvision==0.28.0",
   "ultralytics==8.2.103",
   "onnx==1.22.0",
-  "Pillow==10.4.0",
+  "Pillow==13.0.0",
   "pandas==2.2.3",
   "matplotlib==3.9.2",
   "seaborn==0.13.2",
