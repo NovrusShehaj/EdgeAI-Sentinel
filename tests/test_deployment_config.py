@@ -206,6 +206,21 @@ def test_prometheus_rules_exist():
     assert "sentinel-api:8080" in prom or "sentinel_edge" in prom
 
 
+def test_python_floor_and_train_pins_are_consistent():
+    pyproject = (ROOT / "pyproject.toml").read_text()
+    readme = (ROOT / "README.md").read_text()
+    train_req = (ROOT / "requirements-train.txt").read_text()
+    constraints = (ROOT / "constraints-edge.txt").read_text()
+    assert 'requires-python = ">=3.11"' in pyproject
+    assert "Programming Language :: Python :: 3.11" in pyproject
+    assert "Python 3.11+" in readme
+    assert "Python 3.10+" not in readme
+    assert "ultralytics==8.3.215" in pyproject
+    assert "ultralytics==8.3.215" in train_req
+    assert "ultralytics==8.3.215" in constraints
+    assert "python:3.11-slim-bookworm" in DOCKERFILE.read_text()
+
+
 def test_ci_workflow_is_in_github_path():
     workflow = ROOT / ".github" / "workflows" / "ci.yml"
     deploy = ROOT / ".github" / "workflows" / "deploy.yml"
@@ -216,7 +231,15 @@ def test_ci_workflow_is_in_github_path():
     assert "Dockerfile.edge" in text
     assert "pip-audit -r requirements-edge.txt" in text
     assert "pip-audit -r requirements-edge.txt -c" not in text
+    assert "pip-audit -r requirements-train.txt" in text
+    assert "pip-audit -r requirements-train.txt -c" not in text
+    assert "--ignore-vuln GHSA-rr9w-vmjp-9cg9" in text
+    assert "ImageMath" in text
     assert "PIP_CONSTRAINT: constraints-edge.txt" in text
+    assert '-m "not training"' in text
+    assert "-m training" in text
+    assert "download.pytorch.org/whl/cpu" in text
+    assert 'PYTHON_VERSION: "3.11"' in text
     deploy_text = deploy.read_text()
     assert "workflow_dispatch" in deploy_text
     assert "pull_request" not in deploy_text
