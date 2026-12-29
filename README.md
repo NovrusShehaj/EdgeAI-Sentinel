@@ -4,7 +4,7 @@ Train, export, run, observe, and deploy a single-class object detector on one ed
 
 This repository is **pre-production engineering**, not a production detector. There is no shipped trained ONNX model and no real-world accuracy claim.
 
-![Python](https://img.shields.io/badge/Python-3.10+-blue)
+![Python](https://img.shields.io/badge/Python-3.11+-blue)
 ![Docker](https://img.shields.io/badge/Docker-OCI-blue)
 ![ONNX](https://img.shields.io/badge/ONNX-Runtime-purple)
 
@@ -41,7 +41,7 @@ EdgeAI-Sentinel/
 
 ## Quick start
 
-Python 3.10+ is required. Docker is optional for the container path.
+Python 3.11+ is required. Docker is optional for the container path.
 
 ```bash
 git clone git@github.com:NovrusShehaj/EdgeAI-Sentinel.git
@@ -89,6 +89,8 @@ Do not use `cv2.imshow` on a headless host.
 
 ```bash
 pytest tests/ -v --junitxml=test-results.xml -m "not training"
+# training-marked tests need: pip install -e '.[train]'
+pytest tests/ -v -m training
 ruff check edge training tests scripts benchmarks
 black --check edge training tests scripts benchmarks
 ```
@@ -124,7 +126,7 @@ docker compose -f orchestration/docker/docker-compose.monitoring.yml --profile w
 
 ## Training and data
 
-`python scripts/test_data.py` writes **synthetic** white rectangles for CI and short CPU smoke training. It is not a production dataset.
+`python scripts/test_data.py` writes **synthetic** white rectangles for CI and short CPU smoke training. It is not a production dataset. Training and export need the train extra (`pip install -e '.[train]'` or `pip install -r requirements-train.txt`) on Python 3.11+.
 
 ```bash
 python scripts/test_data.py

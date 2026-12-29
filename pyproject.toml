@@ -7,9 +7,16 @@ name = "edgeai-sentinel"
 version = "0.2.0"
 description = "Edge object-detection pipeline for train, export, infer, observe, and deploy"
 readme = "README.md"
-requires-python = ">=3.10"
+# Pillow 13 (train extra) requires 3.11+. CI, Ruff, Black, and Docker already use 3.11.
+requires-python = ">=3.11"
 license = { text = "MIT" }
 authors = [{ name = "Novrus Shehaj" }]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+]
 dependencies = []
 
 [project.optional-dependencies]
@@ -30,7 +37,7 @@ train = [
   "edgeai-sentinel[edge]",
   "torch==2.13.0",
   "torchvision==0.28.0",
-  "ultralytics==8.2.103",
+  "ultralytics==8.3.215",
   "onnx==1.22.0",
   "Pillow==13.0.0",
   "pandas==2.2.3",

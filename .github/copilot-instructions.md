@@ -2,7 +2,7 @@
 
 ## Project shape
 
-EdgeAI Sentinel is a Python 3.10+ YOLOv8 object-detection pipeline for low-SWaP edge deployment:
+EdgeAI Sentinel is a Python 3.11+ YOLOv8 object-detection pipeline for low-SWaP edge deployment:
 
 - `training/train.py` loads `configs/train_config.yaml`, generates the Ultralytics-compatible `configs/data.yaml`, and trains a YOLO checkpoint using PyTorch/Ultralytics.
 - `training/export.py` converts a `.pt` checkpoint into deployment artifacts. Static 640x640 ONNX is the primary Raspberry Pi/CPU format; TensorRT export is optional and hardware-specific.
@@ -35,7 +35,8 @@ docker build -f orchestration/docker/Dockerfile.edge .
 Run the test suite and one test:
 
 ```bash
-pytest tests/ -v --tb=short
+pytest tests/ -v --tb=short -m "not training"
+pytest tests/ -v --tb=short -m training
 pytest tests/test_inference.py::TestONNXInferenceEngine::test_preprocess_output_shape -v
 ```
 
