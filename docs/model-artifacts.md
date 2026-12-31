@@ -35,12 +35,12 @@ Large weights should live in Git LFS or external artifact storage. This reposito
 
 `python -m training.evaluate` runs the ONNX engine on a YOLO-format split (`data/<split>/images` + `labels`) and writes `results/eval.json` by default. The file records:
 
-- mAP@0.5 and mAP@0.5:0.95 (COCO 101-point interpolation)
-- operating-point precision/recall/F1 at IoU 0.5
-- hardware tags (CPU, RAM, OS, hostname)
+- mAP@0.5 and mAP@0.5:0.95 (COCO 101-point interpolation over detections decoded at `--map-conf`, default 0.001). Classes with zero ground-truth boxes are omitted from the mean
+- operating-point precision/recall/F1 at `--conf` and IoU 0.5
+- hardware tags (CPU, RAM, OS; hostname only with `--include-hostname`)
 - software tags (Python, onnxruntime, OpenCV, NumPy, git SHA)
 
-Synthetic or smoke `--dataset-kind` values force `claim: not_for_production`. Generate images first with `python scripts/test_data.py`. The CI/demo Constant graph is not a trained detector; high mAP on that fixture only proves the metric path, not real-world accuracy.
+`--claim` is `not_for_production` or `measured`. `measured` is rejected when `--dataset-kind` looks like synthetic or smoke. Label class IDs must be integers in `0 .. len(class_names)-1`. Generate images first with `python scripts/test_data.py`. The CI/demo Constant graph is not a trained detector; high mAP on that fixture only proves the metric path, not real-world accuracy.
 
 ## CI / demo graph
 

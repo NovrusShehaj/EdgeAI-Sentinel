@@ -31,19 +31,19 @@ import psutil
 from edge.config import REPO_ROOT, resolve_class_names
 from edge.inference import ONNXInferenceEngine
 from edge.model_manifest import sha256_file
-from scripts.test_data import DATASET_NOTE
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(message)s",
-    datefmt="%Y-%m-%d %H:%M:%S",
-)
 logger = logging.getLogger(__name__)
 
 SCHEMA = "edgeai-sentinel.eval.v1"
 IMAGE_EXTENSIONS = {".bmp", ".jpeg", ".jpg", ".png"}
 COCO_IOU_THRESHOLDS = tuple(round(0.5 + 0.05 * index, 2) for index in range(10))
 SYNTHETIC_MARKERS = ("synthetic", "smoke")
+DEFAULT_DATASET_KIND = "synthetic-white-rectangle-smoke"
+CLAIM_NOT_FOR_PRODUCTION = "not_for_production"
+CLAIM_MEASURED = "measured"
+ALLOWED_CLAIMS = (CLAIM_NOT_FOR_PRODUCTION, CLAIM_MEASURED)
+DEFAULT_MAP_CONF = 0.001
+DEFAULT_OPERATING_CONF = 0.45
 
 
 def xywhn_to_xyxy(
@@ -78,18 +78,32 @@ def box_iou(box_a: np.ndarray, box_b: np.ndarray) -> float:
 
 
 def parse_yolo_label(
-    path: Path, image_width: int, image_height: int
+    path: Path,
+    image_width: int,
+    image_height: int,
+    class_names: Sequence[str],
 ) -> list[tuple[int, np.ndarray]]:
     """Parse a YOLO txt label into (class_id, xyxy) boxes."""
     text = path.read_text().strip()
     if not text:
         return []
     boxes: list[tuple[int, np.ndarray]] = []
+    n_classes = len(class_names)
     for line in text.splitlines():
+        if not line.strip():
+            continue
         parts = line.split()
         if len(parts) != 5:
             raise ValueError(f"Expected YOLO 'class cx cy w h' in {path}, got: {line!r}")
-        class_id = int(float(parts[0]))
+        try:
+            class_id = int(parts[0], 10)
+        except ValueError as exc:
+            raise ValueError(f"Class id must be an integer in {path}, got: {parts[0]!r}") from exc
+        if class_id < 0 or class_id >= n_classes:
+            raise ValueError(
+                f"Class id {class_id} in {path} is outside 0..{n_classes - 1} "
+                f"for class_names={list(class_names)!r}"
+            )
         xc, yc, width, height = (float(part) for part in parts[1:])
         boxes.append((class_id, xywhn_to_xyxy(xc, yc, width, height, image_width, image_height)))
     return boxes
@@ -148,10 +162,17 @@ def match_class(
     return matches, scores
 
 
-def average_precision(matches: Sequence[bool], scores: Sequence[float], n_gt: int) -> float:
-    """COCO-style 101-point interpolated average precision."""
+def average_precision(
+    matches: Sequence[bool], scores: Sequence[float], n_gt: int
+) -> Optional[float]:
+    """COCO-style 101-point interpolated average precision.
+
+    Returns None when the class has no ground truth so callers can exclude it
+    from the mean (COCO). Extra predictions on a zero-GT class are still
+    counted at the operating point.
+    """
     if n_gt <= 0:
-        return 1.0 if len(matches) == 0 else 0.0
+        return None
     if not matches:
         return 0.0
     order = np.argsort(-np.asarray(scores, dtype=np.float64))
@@ -170,16 +191,8 @@ def average_precision(matches: Sequence[bool], scores: Sequence[float], n_gt: in
     return float(np.mean(sampled))
 
 
-def confusion_counts(
-    ground_truth: Sequence[np.ndarray],
-    predictions: Sequence[tuple[float, np.ndarray]],
-    iou_threshold: float,
-) -> tuple[int, int, int]:
-    matches, _ = match_class(ground_truth, predictions, iou_threshold)
-    true_positives = sum(1 for hit in matches if hit)
-    false_positives = sum(1 for hit in matches if not hit)
-    false_negatives = len(ground_truth) - true_positives
-    return true_positives, false_positives, false_negatives
+def _round_or_none(value: Optional[float], digits: int = 6) -> Optional[float]:
+    return None if value is None else round(value, digits)
 
 
 def compute_detection_metrics(
@@ -188,13 +201,20 @@ def compute_detection_metrics(
     class_names: Sequence[str],
     iou_thresholds: Sequence[float] = COCO_IOU_THRESHOLDS,
     operating_iou: float = 0.5,
+    operating_conf: float = DEFAULT_OPERATING_CONF,
 ) -> dict[str, Any]:
-    """Compute mAP@0.5, mAP@0.5:0.95, and operating-point precision/recall."""
+    """Compute mAP@0.5, mAP@0.5:0.95, and operating-point precision/recall.
+
+    Average precision uses every prediction (typically from a low map-conf
+    decode). Operating-point P/R/F1 keeps only scores >= operating_conf.
+    Classes with zero ground-truth boxes are omitted from the mAP mean.
+    """
     per_class: dict[str, Any] = {}
     ap50_values: list[float] = []
     ap_all_values: list[float] = []
     total_tp = total_fp = total_fn = 0
-    total_gt = total_pred = 0
+    total_gt = 0
+    total_pred_op = 0
 
     for class_id, name in enumerate(class_names):
         n_gt = 0
@@ -210,12 +230,12 @@ def compute_detection_metrics(
             ]
             n_gt += len(class_gts)
             n_pred += len(class_preds)
-            true_positives, false_positives, false_negatives = confusion_counts(
-                class_gts, class_preds, operating_iou
-            )
+            op_preds = [(score, box) for score, box in class_preds if score >= operating_conf]
+            matched_op, _ = match_class(class_gts, op_preds, operating_iou)
+            true_positives = sum(1 for hit in matched_op if hit)
             op_tp += true_positives
-            op_fp += false_positives
-            op_fn += false_negatives
+            op_fp += len(matched_op) - true_positives
+            op_fn += len(class_gts) - true_positives
             for threshold in iou_thresholds:
                 matched, scores = match_class(class_gts, class_preds, threshold)
                 matches_by_iou[threshold][0].extend(matched)
@@ -225,38 +245,42 @@ def compute_detection_metrics(
             threshold: average_precision(matched, scores, n_gt)
             for threshold, (matched, scores) in matches_by_iou.items()
         }
-        ap50 = ap_at.get(operating_iou, 0.0)
-        ap50_95 = float(np.mean(list(ap_at.values()))) if ap_at else 0.0
+        ap50 = ap_at.get(operating_iou)
+        defined = [value for value in ap_at.values() if value is not None]
+        ap50_95 = float(np.mean(defined)) if defined else None
         precision = op_tp / (op_tp + op_fp) if (op_tp + op_fp) else 0.0
         recall = op_tp / n_gt if n_gt else 0.0
         f1 = (2 * precision * recall / (precision + recall)) if (precision + recall) else 0.0
         per_class[name] = {
-            "ap50": round(ap50, 6),
-            "ap50_95": round(ap50_95, 6),
+            "ap50": _round_or_none(ap50),
+            "ap50_95": _round_or_none(ap50_95),
             "ground_truth": n_gt,
             "predictions": n_pred,
             "precision": round(precision, 6),
             "recall": round(recall, 6),
             "f1": round(f1, 6),
         }
-        ap50_values.append(ap50)
-        ap_all_values.append(ap50_95)
+        if ap50 is not None:
+            ap50_values.append(ap50)
+        if ap50_95 is not None:
+            ap_all_values.append(ap50_95)
         total_tp += op_tp
         total_fp += op_fp
         total_fn += op_fn
         total_gt += n_gt
-        total_pred += n_pred
+        total_pred_op += op_tp + op_fp
 
     precision = total_tp / (total_tp + total_fp) if (total_tp + total_fp) else 0.0
     recall = total_tp / total_gt if total_gt else 0.0
     f1 = (2 * precision * recall / (precision + recall)) if (precision + recall) else 0.0
     return {
-        "map50": round(float(np.mean(ap50_values)) if ap50_values else 0.0, 6),
-        "map50_95": round(float(np.mean(ap_all_values)) if ap_all_values else 0.0, 6),
+        "map50": _round_or_none(float(np.mean(ap50_values)) if ap50_values else None),
+        "map50_95": _round_or_none(float(np.mean(ap_all_values)) if ap_all_values else None),
         "iou_thresholds": [float(threshold) for threshold in iou_thresholds],
         "per_class": per_class,
         "operating_point": {
             "iou": operating_iou,
+            "confidence": operating_conf,
             "precision": round(precision, 6),
             "recall": round(recall, 6),
             "f1": round(f1, 6),
@@ -264,7 +288,7 @@ def compute_detection_metrics(
             "false_positives": total_fp,
             "false_negatives": total_fn,
             "ground_truth_boxes": total_gt,
-            "predicted_boxes": total_pred,
+            "predicted_boxes": total_pred_op,
         },
     }
 
@@ -294,31 +318,39 @@ def package_version() -> Optional[str]:
         return None
 
 
-def hardware_tags() -> dict[str, Any]:
+def _is_raspberry_pi() -> bool:
+    model_path = Path("/proc/device-tree/model")
+    if model_path.is_file():
+        try:
+            model = model_path.read_text(errors="ignore")
+        except OSError:
+            model = ""
+        if "Raspberry Pi" in model:
+            return True
+    cpuinfo = Path("/proc/cpuinfo")
+    return cpuinfo.is_file() and "Raspberry Pi" in cpuinfo.read_text()
+
+
+def hardware_tags(*, include_hostname: bool = False) -> dict[str, Any]:
     info: dict[str, Any] = {
-        "hostname": socket.gethostname(),
-        "device_name": platform.node(),
         "cpu_model": platform.processor() or "unknown",
         "arch": platform.machine(),
         "os": platform.platform(),
         "cpu_cores_logical": os.cpu_count(),
         "ram_total_mb": round(psutil.virtual_memory().total / 1e6, 1),
-        "is_raspberry_pi": False,
+        "is_raspberry_pi": _is_raspberry_pi(),
     }
     cpuinfo = Path("/proc/cpuinfo")
     if cpuinfo.is_file():
-        text = cpuinfo.read_text()
-        if "Raspberry Pi" in text or "BCM" in text:
-            info["is_raspberry_pi"] = True
-            info["device_name"] = "Raspberry Pi"
-        for line in text.splitlines():
+        for line in cpuinfo.read_text().splitlines():
             if "model name" in line.lower() or line.startswith("Model"):
                 value = line.split(":", 1)[-1].strip()
                 if value:
                     info["cpu_model"] = value
-                    if not info["is_raspberry_pi"]:
-                        info["device_name"] = value[:40]
                     break
+    info["device_name"] = "Raspberry Pi" if info["is_raspberry_pi"] else str(info["cpu_model"])[:40]
+    if include_hostname:
+        info["hostname"] = socket.gethostname()
     return info
 
 
@@ -330,7 +362,6 @@ def software_tags(repo_root: Path) -> dict[str, Any]:
         "opencv": cv2.__version__,
         "edgeai_sentinel": package_version(),
         "git_sha": git_sha(repo_root),
-        "platform": platform.platform(),
     }
 
 
@@ -339,32 +370,55 @@ def is_synthetic_kind(dataset_kind: str) -> bool:
     return any(marker in lowered for marker in SYNTHETIC_MARKERS)
 
 
+def resolve_claim(dataset_kind: str, claim: str) -> str:
+    if claim not in ALLOWED_CLAIMS:
+        raise ValueError(f"claim must be one of {ALLOWED_CLAIMS}, got {claim!r}")
+    if claim == CLAIM_MEASURED and is_synthetic_kind(dataset_kind):
+        raise ValueError(
+            "claim=measured requires a non-synthetic --dataset-kind "
+            "(synthetic/smoke splits are not_for_production only)"
+        )
+    return claim
+
+
+def public_path(path: Path, repo_root: Path) -> str:
+    """Prefer a repo-relative path; fall back to the basename for paths outside Git."""
+    try:
+        return str(Path(path).resolve().relative_to(Path(repo_root).resolve()))
+    except ValueError:
+        return Path(path).name
+
+
 def evaluate_detector(
     model_path: Path,
     data_root: Path,
     split: str = "val",
     class_names: Optional[Sequence[str]] = None,
-    conf_threshold: float = 0.45,
-    iou_threshold: float = 0.45,
+    conf_threshold: float = DEFAULT_OPERATING_CONF,
+    map_conf: float = DEFAULT_MAP_CONF,
+    nms_iou_threshold: float = 0.45,
     num_threads: int = 1,
-    dataset_kind: str = DATASET_NOTE,
-    claim: str = "not_for_production",
+    dataset_kind: str = DEFAULT_DATASET_KIND,
+    claim: str = CLAIM_NOT_FOR_PRODUCTION,
     repo_root: Path = REPO_ROOT,
+    include_hostname: bool = False,
 ) -> dict[str, Any]:
     """Run the ONNX engine over a labeled split and return a tagged metrics payload."""
+    resolved_claim = resolve_claim(dataset_kind, claim)
     pairs = list_split_pairs(Path(data_root), split)
     names = resolve_class_names(explicit=class_names)
     engine = ONNXInferenceEngine(
         model_path=str(model_path),
         class_names=names,
-        conf_threshold=conf_threshold,
-        iou_threshold=iou_threshold,
+        conf_threshold=map_conf,
+        iou_threshold=nms_iou_threshold,
         num_threads=num_threads,
         metrics_enabled=False,
     )
     input_size = engine.input_size
     gts_by_image: dict[str, list[tuple[int, np.ndarray]]] = {}
     preds_by_image: dict[str, list[tuple[int, float, np.ndarray]]] = {}
+    nonempty_labels = 0
     try:
         for image_path, label_path in pairs:
             image = cv2.imread(str(image_path), cv2.IMREAD_COLOR)
@@ -372,7 +426,10 @@ def evaluate_detector(
                 raise FileNotFoundError(f"Failed to read image: {image_path}")
             height, width = image.shape[:2]
             image_id = image_path.name
-            gts_by_image[image_id] = parse_yolo_label(label_path, width, height)
+            boxes = parse_yolo_label(label_path, width, height, names)
+            gts_by_image[image_id] = boxes
+            if boxes:
+                nonempty_labels += 1
             result = engine.infer(image)
             preds_by_image[image_id] = [
                 (
@@ -385,9 +442,12 @@ def evaluate_detector(
     finally:
         engine.close()
 
-    metrics = compute_detection_metrics(gts_by_image, preds_by_image, names)
-    metrics["operating_point"]["confidence"] = conf_threshold
-    resolved_claim = "not_for_production" if is_synthetic_kind(dataset_kind) else claim
+    metrics = compute_detection_metrics(
+        gts_by_image,
+        preds_by_image,
+        names,
+        operating_conf=conf_threshold,
+    )
     return {
         "schema": SCHEMA,
         "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -396,23 +456,24 @@ def evaluate_detector(
             "Do not publish these numbers as production accuracy unless dataset.kind "
             "is a documented real split and claim is measured."
         ),
-        "hardware": hardware_tags(),
+        "hardware": hardware_tags(include_hostname=include_hostname),
         "software": software_tags(repo_root),
         "model": {
-            "path": str(Path(model_path)),
+            "path": public_path(Path(model_path), repo_root),
             "sha256": sha256_file(Path(model_path)),
             "class_names": list(names),
             "input_size": input_size,
-            "conf_threshold": conf_threshold,
-            "iou_threshold": iou_threshold,
+            "map_conf": map_conf,
+            "operating_conf": conf_threshold,
+            "nms_iou_threshold": nms_iou_threshold,
             "threads": num_threads,
         },
         "dataset": {
-            "root": str(Path(data_root)),
+            "root": public_path(Path(data_root), repo_root),
             "split": split,
             "kind": dataset_kind,
             "image_count": len(pairs),
-            "label_count": len(pairs),
+            "nonempty_label_files": nonempty_labels,
             "ground_truth_boxes": metrics["operating_point"]["ground_truth_boxes"],
         },
         "metrics": metrics,
@@ -426,24 +487,56 @@ def write_results(payload: dict[str, Any], output_path: Path) -> Path:
     return target
 
 
+def _format_map(value: Optional[float]) -> str:
+    return "n/a" if value is None else f"{value:.4f}"
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
     parser = argparse.ArgumentParser(
         description="Evaluate an ONNX detector on a YOLO-format labeled split."
     )
     parser.add_argument("--model", type=str, required=True, help="Path to an ONNX model")
     parser.add_argument("--data-root", type=str, default="data")
-    parser.add_argument("--split", type=str, default="val", choices=("train", "val"))
+    parser.add_argument("--split", type=str, default="val", choices=("train", "val", "test"))
     parser.add_argument("--output", type=str, default="results/eval.json")
     parser.add_argument("--classes", nargs="+", default=None)
-    parser.add_argument("--conf", type=float, default=0.45)
-    parser.add_argument("--iou", type=float, default=0.45)
+    parser.add_argument(
+        "--conf",
+        type=float,
+        default=DEFAULT_OPERATING_CONF,
+        help="Operating-point confidence for precision/recall/F1",
+    )
+    parser.add_argument(
+        "--map-conf",
+        type=float,
+        default=DEFAULT_MAP_CONF,
+        dest="map_conf",
+        help="Low decode threshold used for the mAP PR curve (default 0.001)",
+    )
+    parser.add_argument(
+        "--iou",
+        type=float,
+        default=0.45,
+        help="NMS IoU threshold passed to the ONNX engine",
+    )
     parser.add_argument("--threads", type=int, default=1)
-    parser.add_argument("--dataset-kind", type=str, default=DATASET_NOTE)
+    parser.add_argument("--dataset-kind", type=str, default=DEFAULT_DATASET_KIND)
     parser.add_argument(
         "--claim",
         type=str,
-        default="not_for_production",
-        help="Overridden to not_for_production when --dataset-kind is synthetic/smoke",
+        choices=ALLOWED_CLAIMS,
+        default=CLAIM_NOT_FOR_PRODUCTION,
+        help="measured is rejected when --dataset-kind looks like synthetic/smoke",
+    )
+    parser.add_argument(
+        "--include-hostname",
+        action="store_true",
+        help="Include hostname in hardware tags (off by default for publishable files)",
     )
     args = parser.parse_args(argv)
 
@@ -452,23 +545,29 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         logger.error("Model not found: %s", model_path)
         return 1
 
-    payload = evaluate_detector(
-        model_path=model_path,
-        data_root=Path(args.data_root),
-        split=args.split,
-        class_names=args.classes,
-        conf_threshold=args.conf,
-        iou_threshold=args.iou,
-        num_threads=args.threads,
-        dataset_kind=args.dataset_kind,
-        claim=args.claim,
-    )
+    try:
+        payload = evaluate_detector(
+            model_path=model_path,
+            data_root=Path(args.data_root),
+            split=args.split,
+            class_names=args.classes,
+            conf_threshold=args.conf,
+            map_conf=args.map_conf,
+            nms_iou_threshold=args.iou,
+            num_threads=args.threads,
+            dataset_kind=args.dataset_kind,
+            claim=args.claim,
+            include_hostname=args.include_hostname,
+        )
+    except ValueError as exc:
+        logger.error("%s", exc)
+        return 1
     output = write_results(payload, Path(args.output))
     logger.info("Wrote %s (claim=%s)", output, payload["claim"])
     logger.info(
-        "mAP@0.5=%.4f mAP@0.5:0.95=%.4f images=%s",
-        payload["metrics"]["map50"],
-        payload["metrics"]["map50_95"],
+        "mAP@0.5=%s mAP@0.5:0.95=%s images=%s",
+        _format_map(payload["metrics"]["map50"]),
+        _format_map(payload["metrics"]["map50_95"]),
         payload["dataset"]["image_count"],
     )
     return 0

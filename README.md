@@ -140,7 +140,7 @@ python scripts/generate_demo_onnx.py --output models/demo.onnx --manifest models
 python -m training.evaluate --model models/demo.onnx --data-root data --split val --output results/eval_synthetic.json
 ```
 
-The report includes mAP@0.5, mAP@0.5:0.95, and hardware/software tags. Synthetic smoke data and the CI/demo Constant ONNX graph force `claim: not_for_production`; the demo graph emits a fixed box, so mAP on the random-rectangle val split is expected to be near zero. Do not publish mAP, FPS, or power numbers unless they come from a measured file in `results/` with hardware and software tags.
+The report includes mAP@0.5, mAP@0.5:0.95 (decoded at `--map-conf`, default 0.001), operating-point P/R/F1 at `--conf`, and hardware/software tags. `--claim measured` is rejected on synthetic or smoke `--dataset-kind` values. The demo graph emits a fixed box, so mAP on the random-rectangle val split is expected to be near zero. Do not publish mAP, FPS, or power numbers unless they come from a measured file in `results/` with hardware and software tags.
 
 The committed `results/gpu_benchmark.json` is **CPU-only** Ultralytics `yolov8n` timing. Raspberry Pi and RTX 3060 figures are not present and are not claimed.
 
