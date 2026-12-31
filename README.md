@@ -152,7 +152,7 @@ Kubernetes uses a per-node hostPath at `/opt/sentinel/models`, `/live` for liven
 ## Security notes
 
 - `/infer` requires `X-API-Token` or `Authorization: Bearer`
-- Uploads are capped by `MAX_UPLOAD_BYTES` and `MAX_IMAGE_SIDE`
+- Before parsing, `/infer` authenticates and caps the entire multipart request with `MAX_UPLOAD_BYTES` and `UPLOAD_TIMEOUT_S`. Images are checked against `MAX_IMAGE_SIDE` and `MAX_IMAGE_PIXELS` before pixel decode; one request is admitted at a time.
 - `/metrics` allows a token or private/loopback CIDRs
 - Do not expose port 8080 to the public Internet without TLS
 - No Grafana password is stored in Git

@@ -11,6 +11,7 @@ from prometheus_client import generate_latest
 
 from edge.demo_model import write_yolo_constant_onnx
 from edge.inference import (
+    InferenceBusy,
     InferenceTimeout,
     LetterboxTransform,
     ONNXInferenceEngine,
@@ -133,6 +134,45 @@ class TestONNXInferenceEngine:
         output = generate_latest(isolated_registry).decode()
         assert "sentinel_inferences_total" in output
         assert 'status="timeout"' in output
+
+    def test_timed_out_lingering_native_work_is_not_queued(
+        self, demo_onnx, dummy_image, isolated_registry
+    ):
+        engine = ONNXInferenceEngine(
+            model_path=demo_onnx,
+            class_names=["object"],
+            num_threads=1,
+            timeout_s=0.05,
+            registry=isolated_registry,
+        )
+        release, started = threading.Event(), threading.Event()
+        native = engine._run_session
+        calls = 0
+
+        def slow_run(blob):
+            nonlocal calls
+            calls += 1
+            started.set()
+            assert release.wait(5)
+            return native(blob)
+
+        engine._run_session = slow_run
+        try:
+            with pytest.raises(InferenceTimeout):
+                engine.infer(dummy_image)
+            assert started.is_set()
+            for _ in range(5):
+                with pytest.raises(InferenceBusy):
+                    engine.infer(dummy_image)
+            assert calls == 1
+        finally:
+            release.set()
+        engine._pending.result(timeout=3)
+        assert calls == 1
+        engine.timeout_s = 5
+        assert engine.infer(dummy_image).detections
+        assert calls == 2
+        engine.close()
 
     def test_error_counter(self, demo_onnx, dummy_image, isolated_registry):
         engine = ONNXInferenceEngine(
