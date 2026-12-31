@@ -27,6 +27,8 @@ test-results.xml
 id_rsa
 inventory.local.ini
 secrets/
+# Local Alertmanager overlay (copy monitoring/alertmanager, then set ALERTMANAGER_CONFIG_DIR)
+monitoring/alertmanager.local/
 
 # Local models and generated images
 *.onnx

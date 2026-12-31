@@ -1,6 +1,8 @@
 # Local compose scrape configuration.
 # Fleet IPs belong in a private inventory, not in this repository.
-# Alertmanager routing is intentionally empty until an on-call path exists.
+# Alertmanager is the compose service on :9093. Receiver URLs live in
+# monitoring/alertmanager and target host.docker.internal; do not put
+# on-call credentials in this tree.
 
 global:
   scrape_interval: 15s
@@ -36,9 +38,16 @@ scrape_configs:
         labels:
           device_type: "workstation"
 
+  - job_name: "alertmanager"
+    scrape_interval: 30s
+    static_configs:
+      - targets:
+          - "alertmanager:9093"
+        labels:
+          role: "monitoring"
+
 alerting:
   alertmanagers:
     - static_configs:
-        - targets: []
-          labels:
-            routing: "not_configured"
+        - targets:
+            - "alertmanager:9093"

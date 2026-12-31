@@ -27,3 +27,12 @@ groups:
         annotations:
           summary: "Sentinel p95 inference latency is above 500ms"
           description: "p95 latency on {{ $labels.instance }} is {{ $value }} ms."
+
+      - alert: SentinelAlertmanagerDown
+        expr: up{job="alertmanager"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Alertmanager scrape target is down"
+          description: "Prometheus cannot scrape Alertmanager on {{ $labels.instance }} for more than 2 minutes."

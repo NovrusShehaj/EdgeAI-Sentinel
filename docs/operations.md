@@ -26,7 +26,17 @@ Useful series:
 
 ## Alerts
 
-`monitoring/prometheus/alert_rules.yml` defines scrape-down, readiness failure, and high p95 latency. Alertmanager targets are empty; routing is not configured.
+`monitoring/prometheus/alert_rules.yml` defines scrape-down, readiness failure, high p95 latency, and Alertmanager itself being unscrapeable. Prometheus sends those alerts to the compose Alertmanager service (`alertmanager:9093`, UI on `http://127.0.0.1:9093`). `monitoring/alertmanager/alertmanager.yml` routes `severity=critical` and `severity=warning` to named webhook placeholders on `host.docker.internal:5001` so a receiver on the Docker host is reachable from the container. Nothing in this repository listens on `:5001`; deliveries fail until you start a local receiver or mount an overlay.
+
+For a private overlay (gitignored):
+
+```bash
+cp -R monitoring/alertmanager monitoring/alertmanager.local
+# edit monitoring/alertmanager.local/alertmanager.yml
+export ALERTMANAGER_CONFIG_DIR=../../monitoring/alertmanager.local
+```
+
+Do not commit SMTP passwords, Slack tokens, or PagerDuty keys. Placeholder webhooks will increment `alertmanager_notifications_failed_total` until a real receiver exists; do not alert on that series until then.
 
 ## Common failures
 
