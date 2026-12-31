@@ -53,6 +53,7 @@ dev = [
 [project.scripts]
 sentinel-infer = "edge.inference:main"
 sentinel-demo-onnx = "edge.demo_model:main"
+sentinel-eval = "training.evaluate:main"
 
 [tool.setuptools.packages.find]
 include = ["edge*", "training*", "benchmarks*", "scripts*"]
