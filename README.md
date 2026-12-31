@@ -22,7 +22,7 @@ This repository is **pre-production engineering**, not a production detector. Th
 ```
 EdgeAI-Sentinel/
 ├── edge/                         # Inference engine and FastAPI server
-├── training/                     # YOLOv8 train/export helpers
+├── training/                     # YOLOv8 train/export/eval helpers
 ├── benchmarks/                   # GPU and edge benchmark scripts
 ├── tests/                        # Unit and contract tests
 ├── scripts/                      # Synthetic data and demo ONNX helpers
@@ -132,7 +132,15 @@ python training/train.py --config configs/train_config.yaml --epochs 1 --device 
 python training/export.py --checkpoint runs/train/exp/weights/best.pt --format onnx
 ```
 
-Do not publish mAP, FPS, or power numbers unless they come from a measured file in `results/` with hardware and software tags.
+Evaluate a labeled split and write a tagged JSON file:
+
+```bash
+python scripts/test_data.py
+python scripts/generate_demo_onnx.py --output models/demo.onnx --manifest models/model_manifest.json
+python -m training.evaluate --model models/demo.onnx --data-root data --split val --output results/eval_synthetic.json
+```
+
+The report includes mAP@0.5, mAP@0.5:0.95, and hardware/software tags. Synthetic smoke data and the CI/demo Constant ONNX graph force `claim: not_for_production`; the demo graph emits a fixed box, so mAP on the random-rectangle val split is expected to be near zero. Do not publish mAP, FPS, or power numbers unless they come from a measured file in `results/` with hardware and software tags.
 
 The committed `results/gpu_benchmark.json` is **CPU-only** Ultralytics `yolov8n` timing. Raspberry Pi and RTX 3060 figures are not present and are not claimed.
 
