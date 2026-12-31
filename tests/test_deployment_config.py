@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
+from urllib.parse import urlparse
 
 import pytest
 import yaml
@@ -78,9 +80,12 @@ def test_compose_has_no_default_grafana_password():
 def test_compose_bind_mounts_use_shared_selinux_relabel():
     text = COMPOSE.read_text()
     assert "../../monitoring/prometheus:/etc/prometheus:ro,z" in text
-    assert "../../monitoring/alertmanager:/etc/alertmanager:ro,z" in text
+    assert (
+        "${ALERTMANAGER_CONFIG_DIR:-../../monitoring/alertmanager}:/etc/alertmanager:ro,z" in text
+    )
     assert "../../monitoring/grafana:/etc/grafana/provisioning:ro,z" in text
     assert "${SENTINEL_MODEL_DIR:-../../models}:/app/models:ro,z" in text
+    assert text.count("host.docker.internal:host-gateway") >= 2
     assert "- /proc:/host/proc:ro" in text
     assert "- /sys:/host/sys:ro" in text
     assert "- /:/rootfs:ro" in text
@@ -176,10 +181,10 @@ def test_compose_config_default_stack_needs_only_grafana_password():
     assert alertmanager.get("bind", {}).get("selinux") == "z"
     assert grafana.get("bind", {}).get("selinux") == "z"
     published = rendered["services"]["alertmanager"]["ports"][0]
-    assert str(published.get("published", "")) == "9093" or published.get("published") == 9093
-    host_ip = published.get("host_ip") or published.get("published_ip")
-    if host_ip:
-        assert host_ip == "127.0.0.1"
+    assert str(published.get("published")) == "9093"
+    assert published.get("host_ip") == "127.0.0.1"
+    extra_hosts = rendered["services"]["alertmanager"].get("extra_hosts") or []
+    assert any("host.docker.internal" in str(item) for item in extra_hosts)
     proc = _bind_volume(rendered["services"]["node-exporter"], "/host/proc")
     assert proc.get("read_only") is True
     assert proc.get("bind", {}).get("selinux") in {None, ""}
@@ -213,6 +218,21 @@ def test_compose_config_with_api_profile_renders_without_default_token():
     models = _bind_volume(rendered["services"]["sentinel-api"], "/app/models")
     assert models.get("read_only") is True
     assert models.get("bind", {}).get("selinux") == "z"
+
+
+def test_compose_config_alertmanager_overlay_dir():
+    result = _compose_config(
+        "config",
+        extra_env={
+            "GRAFANA_ADMIN_PASSWORD": "test-only-grafana-password",
+            "ALERTMANAGER_CONFIG_DIR": "/tmp/sentinel-alertmanager.local",
+        },
+    )
+    assert result.returncode == 0, result.stderr
+    rendered = yaml.safe_load(result.stdout)
+    alertmanager = _bind_volume(rendered["services"]["alertmanager"], "/etc/alertmanager")
+    source = str(alertmanager.get("source") or alertmanager.get("bind", {}).get("source") or "")
+    assert source.endswith("sentinel-alertmanager.local")
 
 
 def test_kubernetes_uses_ready_and_host_models():
@@ -260,6 +280,9 @@ def _iter_routes(route: dict):
         yield from _iter_routes(child)
 
 
+_SEVERITY_EQUAL = re.compile(r'^severity="([^"]+)"$')
+
+
 def test_prometheus_rules_exist():
     assert ALERTS.is_file()
     alerts = yaml.safe_load(ALERTS.read_text())
@@ -267,6 +290,7 @@ def test_prometheus_rules_exist():
     assert "SentinelTargetDown" in names
     assert "SentinelReadyFailed" in names
     assert "SentinelHighP95Latency" in names
+    assert "SentinelAlertmanagerDown" in names
     prom = PROM.read_text()
     assert "alert_rules.yml" in prom
     assert "sentinel-api:8080" in prom or "sentinel_edge" in prom
@@ -288,9 +312,9 @@ def test_alertmanager_routes_severities_to_placeholder_receivers():
     severity_to_receiver = {}
     for route in _iter_routes(root):
         for matcher in route.get("matchers") or []:
-            if "severity=" in matcher:
-                severity = matcher.split("=", 1)[1].strip().strip('"')
-                severity_to_receiver[severity] = route["receiver"]
+            matched = _SEVERITY_EQUAL.match(str(matcher))
+            if matched:
+                severity_to_receiver[matched.group(1)] = route["receiver"]
     assert severity_to_receiver["critical"] == "critical-placeholder"
     assert severity_to_receiver["warning"] == "warning-placeholder"
 
@@ -299,7 +323,7 @@ def test_alertmanager_routes_severities_to_placeholder_receivers():
         for group in yaml.safe_load(ALERTS.read_text())["groups"]
         for rule in group["rules"]
     }
-    assert alert_severities <= set(severity_to_receiver) | {"info"}
+    assert alert_severities <= set(severity_to_receiver)
     for severity in alert_severities:
         assert severity in severity_to_receiver
 
@@ -308,7 +332,10 @@ def test_alertmanager_routes_severities_to_placeholder_receivers():
         assert key not in FORBIDDEN_SECRET_KEYS
         if key == "url":
             assert isinstance(value, str)
-            assert value.startswith("http://127.0.0.1:")
+            parsed = urlparse(value)
+            assert parsed.scheme == "http"
+            assert parsed.hostname == "host.docker.internal"
+            assert parsed.port == 5001
             assert "@" not in value
 
     for receiver in config["receivers"]:
@@ -316,6 +343,37 @@ def test_alertmanager_routes_severities_to_placeholder_receivers():
         assert extra_keys == set()
         for webhook in receiver.get("webhook_configs") or []:
             assert set(webhook) <= {"url", "send_resolved"}
+
+
+def test_gitignore_covers_alertmanager_overlay():
+    text = (ROOT / ".gitignore").read_text()
+    assert "monitoring/alertmanager.local/" in text
+    example = (ROOT / ".env.monitoring.example").read_text()
+    assert "ALERTMANAGER_CONFIG_DIR" in example
+
+
+def test_alertmanager_inhibit_matches_instance_across_severities():
+    config = yaml.safe_load(ALERTMANAGER.read_text())
+    assert len(config["inhibit_rules"]) == 1
+    rule = config["inhibit_rules"][0]
+    assert rule["source_matchers"] == ['severity="critical"']
+    assert rule["target_matchers"] == ['severity="warning"']
+    assert rule["equal"] == ["instance"]
+
+    grouped: dict[str, list[dict]] = {}
+    for group in yaml.safe_load(ALERTS.read_text())["groups"]:
+        for alert in group["rules"]:
+            grouped.setdefault(alert["labels"]["severity"], []).append(alert)
+    assert grouped["critical"]
+    assert grouped["warning"]
+    for alert in grouped["critical"] + grouped["warning"]:
+        blob = " ".join(
+            [
+                str(alert.get("expr", "")),
+                str(alert.get("annotations", {}).get("description", "")),
+            ]
+        )
+        assert "instance" in blob
 
 
 def test_ci_workflow_is_in_github_path():

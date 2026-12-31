@@ -21,8 +21,11 @@
 # mounts (/proc, /sys, /).
 #
 # Alertmanager is included. Severity routes (critical, warning) go to
-# localhost webhook placeholders with no credentials. Replace those URLs
-# in a private overlay before production.
+# host.docker.internal:5001 webhook placeholders with no credentials
+# (the Docker host, not the container loopback). Nothing listens there
+# by default. For a private overlay:
+#   cp -R ../../monitoring/alertmanager ../../monitoring/alertmanager.local
+#   export ALERTMANAGER_CONFIG_DIR=../../monitoring/alertmanager.local
 
 services:
   prometheus:
@@ -51,10 +54,12 @@ services:
     image: prom/alertmanager:v0.27.0
     container_name: sentinel-alertmanager
     volumes:
-      - ../../monitoring/alertmanager:/etc/alertmanager:ro,z
+      - ${ALERTMANAGER_CONFIG_DIR:-../../monitoring/alertmanager}:/etc/alertmanager:ro,z
       - alertmanager_data:/alertmanager
     ports:
       - "127.0.0.1:9093:9093"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     command:
       - "--config.file=/etc/alertmanager/alertmanager.yml"
       - "--storage.path=/alertmanager"

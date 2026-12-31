@@ -1,10 +1,11 @@
 # Local Alertmanager routing for the Sentinel monitoring stack.
 #
-# Receivers are loopback webhook placeholders with no credentials so the
-# compose stack can start. Nothing in this repository listens on :5001;
-# Alertmanager will log delivery failures until an operator replaces the
-# URLs in a private, gitignored overlay. Do not commit SMTP passwords,
-# Slack tokens, PagerDuty keys, or other receiver secrets.
+# Placeholder webhooks target host.docker.internal:5001 so a receiver on the
+# Docker host can be reached from inside the container. Nothing in this
+# repository listens on :5001; deliveries fail until an operator starts a
+# local receiver or mounts a private overlay via ALERTMANAGER_CONFIG_DIR.
+# Do not commit SMTP passwords, Slack tokens, PagerDuty keys, or other
+# receiver secrets.
 
 global:
   resolve_timeout: 5m
@@ -24,22 +25,24 @@ route:
       receiver: warning-placeholder
 
 inhibit_rules:
+  # Critical edge failure on an instance mutes warning noise on that same
+  # instance. Rules do not share alertname (each name has one severity).
   - source_matchers:
       - severity="critical"
     target_matchers:
       - severity="warning"
-    equal: [alertname, instance]
+    equal: [instance]
 
 receivers:
   - name: default-placeholder
     webhook_configs:
-      - url: http://127.0.0.1:5001/sentinel-alerts/default
+      - url: http://host.docker.internal:5001/sentinel-alerts/default
         send_resolved: true
   - name: critical-placeholder
     webhook_configs:
-      - url: http://127.0.0.1:5001/sentinel-alerts/critical
+      - url: http://host.docker.internal:5001/sentinel-alerts/critical
         send_resolved: true
   - name: warning-placeholder
     webhook_configs:
-      - url: http://127.0.0.1:5001/sentinel-alerts/warning
+      - url: http://host.docker.internal:5001/sentinel-alerts/warning
         send_resolved: true
