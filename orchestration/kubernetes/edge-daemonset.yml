@@ -29,6 +29,8 @@ data:
   INFER_TIMEOUT_S: "5"
   MAX_UPLOAD_BYTES: "5242880"
   MAX_IMAGE_SIDE: "4096"
+  MAX_IMAGE_PIXELS: "4194304"
+  UPLOAD_TIMEOUT_S: "15"
   ALLOWED_HOSTS: "*"
   MODEL_PATH: "/models/best.onnx"
   MODEL_MANIFEST_PATH: "/models/model_manifest.json"

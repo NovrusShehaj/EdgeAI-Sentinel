@@ -12,29 +12,39 @@ Endpoints:
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import logging
+import math
 import os
 import secrets
+import threading
 import time
 from contextlib import asynccontextmanager
 from typing import Optional
 
-import cv2
-import numpy as np
 import psutil
 from fastapi import FastAPI, File, Header, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, PlainTextResponse, Response
 from pydantic import BaseModel, Field
+from starlette.datastructures import Headers
 from starlette.middleware.trustedhost import TrustedHostMiddleware
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from edge.config import resolve_class_names
-from edge.inference import InferenceResult, InferenceTimeout, ONNXInferenceEngine
+from edge.image_input import (
+    IMAGE_FORMATS,
+    MAX_DECODE_PIXELS,
+    MAX_DECODE_SIDE,
+    ImageInputError,
+    decode_image,
+)
+from edge.inference import InferenceBusy, InferenceResult, InferenceTimeout, ONNXInferenceEngine
 
 logger = logging.getLogger(__name__)
 
-ALLOWED_CONTENT_TYPES = {"image/jpeg", "image/png", "image/bmp"}
+ALLOWED_CONTENT_TYPES = frozenset(IMAGE_FORMATS)
 PRIVATE_CIDRS = (
     "127.0.0.1/32",
     "::1/128",
@@ -46,6 +56,7 @@ PRIVATE_CIDRS = (
 _engine: Optional[ONNXInferenceEngine] = None
 _startup_time: float = 0.0
 _load_error: Optional[str] = None
+_processing_slot = threading.Lock()
 
 
 def _env_int(name: str, default: int) -> int:
@@ -56,12 +67,30 @@ def _env_float(name: str, default: float) -> float:
     return float(os.getenv(name, str(default)))
 
 
+def _bounded_env_int(name: str, default: int, maximum: int) -> int:
+    value = _env_int(name, default)
+    if not 1 <= value <= maximum:
+        raise ValueError(f"{name} must be between 1 and {maximum}")
+    return value
+
+
 def max_upload_bytes() -> int:
-    return _env_int("MAX_UPLOAD_BYTES", 5 * 1024 * 1024)
+    return _bounded_env_int("MAX_UPLOAD_BYTES", 5 * 1024 * 1024, 32 * 1024 * 1024)
 
 
 def max_image_side() -> int:
-    return _env_int("MAX_IMAGE_SIDE", 4096)
+    return _bounded_env_int("MAX_IMAGE_SIDE", 4096, MAX_DECODE_SIDE)
+
+
+def max_image_pixels() -> int:
+    return _bounded_env_int("MAX_IMAGE_PIXELS", 4 * 1024 * 1024, MAX_DECODE_PIXELS)
+
+
+def upload_timeout_s() -> float:
+    value = _env_float("UPLOAD_TIMEOUT_S", 15.0)
+    if not math.isfinite(value) or not 0 < value <= 60:
+        raise ValueError("UPLOAD_TIMEOUT_S must be greater than 0 and at most 60")
+    return value
 
 
 def api_token() -> str:
@@ -73,7 +102,10 @@ def metrics_token() -> str:
 
 
 def infer_timeout_s() -> float:
-    return _env_float("INFER_TIMEOUT_S", 5.0)
+    value = _env_float("INFER_TIMEOUT_S", 5.0)
+    if not math.isfinite(value) or not 0 < value <= 60:
+        raise ValueError("INFER_TIMEOUT_S must be greater than 0 and at most 60")
+    return value
 
 
 def allowed_hosts() -> list[str]:
@@ -138,6 +170,102 @@ def require_infer_auth(
         raise HTTPException(status_code=401, detail="API_TOKEN is not configured")
     if not _tokens_match(provided, expected):
         raise HTTPException(status_code=401, detail="Invalid or missing API token")
+
+
+class InferenceAdmissionMiddleware:
+    """Authenticate, admit one request, and cap the actual body before parsing.
+
+    Buffer only the admitted request, including multipart overhead. Replaying
+    the bounded body lets FastAPI retain its normal UploadFile/OpenAPI contract.
+    No Content-Length or multipart parser is trusted to enforce the byte cap.
+    """
+
+    def __init__(self, app: ASGIApp):
+        self.app = app
+        self._slot = threading.Lock()
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or scope["method"] != "POST":
+            await self.app(scope, receive, send)
+            return
+        path = scope["path"]
+        root_path = scope.get("root_path", "")
+        if root_path and path.startswith(root_path + "/"):
+            path = path[len(root_path) :]
+        if path != "/infer":
+            await self.app(scope, receive, send)
+            return
+
+        async def reject(status: int, detail: str, headers=None) -> None:
+            await JSONResponse({"detail": detail}, status_code=status, headers=headers)(
+                scope, receive, send
+            )
+
+        headers = Headers(scope=scope)
+        try:
+            require_infer_auth(headers.get("x-api-token"), headers.get("authorization"))
+        except HTTPException as exc:
+            await reject(exc.status_code, exc.detail)
+            return
+        limit = max_upload_bytes()
+        lengths = headers.getlist("content-length")
+        if lengths:
+            # Avoid int conversion of arbitrarily long user-controlled strings.
+            if (
+                len(lengths) != 1
+                or not lengths[0].isascii()
+                or not lengths[0].isdigit()
+                or len(lengths[0]) > 20
+            ):
+                await reject(400, "Invalid Content-Length")
+                return
+            if int(lengths[0]) > limit:
+                await reject(413, "Upload exceeds size limit")
+                return
+        if not self._slot.acquire(blocking=False):
+            await reject(429, "Inference busy; retry later", {"Retry-After": "1"})
+            return
+        try:
+
+            async def read_body() -> bytes:
+                body = bytearray()
+                while True:
+                    message = await receive()
+                    if message["type"] == "http.disconnect":
+                        raise ConnectionError("Client disconnected")
+                    chunk = message.get("body", b"")
+                    if len(body) + len(chunk) > limit:
+                        raise HTTPException(status_code=413, detail="Upload exceeds size limit")
+                    body.extend(chunk)
+                    if not message.get("more_body", False):
+                        return bytes(body)
+
+            try:
+                body = await asyncio.wait_for(read_body(), timeout=upload_timeout_s())
+            except HTTPException as exc:
+                await reject(exc.status_code, exc.detail)
+                return
+            except asyncio.TimeoutError:
+                await reject(408, "Upload timed out")
+                return
+            except ConnectionError:
+                return
+
+            if lengths and len(body) != int(lengths[0]):
+                await reject(400, "Content-Length does not match body")
+                return
+            sent = False
+
+            async def replay() -> Message:
+                nonlocal sent
+                if not sent:
+                    sent = True
+                    return {"type": "http.request", "body": body, "more_body": False}
+                return await receive()
+
+            await self.app(scope, replay, send)
+        finally:
+            self._slot.release()
 
 
 def allow_metrics_access(
@@ -236,6 +364,12 @@ def _load_engine() -> Optional[ONNXInferenceEngine]:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global _engine, _startup_time
+    # Validate operator limits before serving requests.
+    max_upload_bytes()
+    max_image_side()
+    max_image_pixels()
+    upload_timeout_s()
+    infer_timeout_s()
     _startup_time = time.time()
     logger.info("Starting EdgeAI Sentinel API server...")
     _engine = _load_engine()
@@ -252,6 +386,8 @@ app = FastAPI(
     version="0.2.0",
     lifespan=lifespan,
 )
+
+app.add_middleware(InferenceAdmissionMiddleware)
 
 _hosts = allowed_hosts()
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=_hosts)
@@ -324,7 +460,6 @@ async def model_info():
 
 @app.post("/infer", response_model=InferenceResponse, tags=["Inference"])
 async def run_inference(
-    request: Request,
     file: UploadFile = File(...),
     x_api_token: Optional[str] = Header(default=None, alias="X-API-Token"),
     authorization: Optional[str] = Header(default=None),
@@ -333,39 +468,52 @@ async def run_inference(
     if not _engine_ready():
         raise HTTPException(status_code=503, detail="Model not loaded")
 
-    content_length = request.headers.get("content-length")
     limit = max_upload_bytes()
-    if content_length:
-        try:
-            if int(content_length) > limit:
-                raise HTTPException(status_code=413, detail="Upload exceeds size limit")
-        except ValueError:
-            raise HTTPException(status_code=400, detail="Invalid Content-Length") from None
-
     if file.content_type not in ALLOWED_CONTENT_TYPES:
         raise HTTPException(
-            status_code=400,
-            detail=f"Unsupported image type: {file.content_type}. Use JPEG, PNG, or BMP.",
+            status_code=400, detail="Unsupported image type. Use JPEG, PNG, or BMP."
         )
 
     contents = await file.read(limit + 1)
     if len(contents) > limit:
         raise HTTPException(status_code=413, detail="Upload exceeds size limit")
 
-    image = cv2.imdecode(np.frombuffer(contents, np.uint8), cv2.IMREAD_COLOR)
-    if image is None:
-        raise HTTPException(status_code=400, detail="Could not decode image")
-
-    height, width = image.shape[:2]
-    side_limit = max_image_side()
-    if height > side_limit or width > side_limit:
+    # Offload both decoding and inference. Hold the processing slot until the
+    # actual worker exits, even if a request task is cancelled/disconnected.
+    engine = _engine
+    content_type = file.content_type
+    side_limit, pixel_limit = max_image_side(), max_image_pixels()
+    if not _processing_slot.acquire(blocking=False):
         raise HTTPException(
-            status_code=400,
-            detail=f"Image dimensions {width}x{height} exceed {side_limit}px limit",
+            status_code=429, detail="Inference busy; retry later", headers={"Retry-After": "1"}
         )
 
+    def process() -> tuple[InferenceResult, int, int]:
+        try:
+            image = decode_image(contents, content_type, side_limit, pixel_limit)
+            height, width = image.shape[:2]
+            return engine.infer(image), width, height
+        finally:
+            _processing_slot.release()
+
     try:
-        result: InferenceResult = _engine.infer(image)
+        future = asyncio.get_running_loop().run_in_executor(None, process)
+    except BaseException:
+        _processing_slot.release()
+        raise
+
+    try:
+        result, width, height = await asyncio.shield(future)
+    except asyncio.CancelledError:
+        # Retrieve any detached worker exception once it finishes.
+        future.add_done_callback(lambda task: task.exception() if not task.cancelled() else None)
+        raise
+    except ImageInputError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except InferenceBusy as exc:
+        raise HTTPException(
+            status_code=429, detail="Inference busy; retry later", headers={"Retry-After": "1"}
+        ) from exc
     except InferenceTimeout as exc:
         logger.error("Inference timed out: %s", exc)
         raise HTTPException(status_code=504, detail="Inference timed out") from exc

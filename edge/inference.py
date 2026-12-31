@@ -13,7 +13,7 @@ import logging
 import os
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeout
 from dataclasses import dataclass
 from pathlib import Path
@@ -30,6 +30,10 @@ logger = logging.getLogger(__name__)
 
 _SHARED_METRICS = None
 _SHARED_METRICS_LOCK = threading.Lock()
+
+
+class InferenceBusy(RuntimeError):
+    """A previous timed-out native session is still executing."""
 
 
 class InferenceTimeout(TimeoutError):
@@ -285,6 +289,7 @@ class ONNXInferenceEngine:
         self.manifest: dict = {}
         self._lock = threading.Lock()
         self._frame_counter = 0
+        self._pending: Optional[Future] = None
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="onnx-infer")
 
         if not self.model_path.exists():
@@ -381,8 +386,8 @@ class ONNXInferenceEngine:
         """
         Run inference on a single BGR image.
 
-        session.run is serialized. Concurrent API requests queue on the engine
-        lock rather than sharing an unsafe ORT session.
+        session.run is serialized. A timed-out native call may still be
+        running; never queue additional work behind that call.
         """
         with self._lock:
             if not self.is_ready():
@@ -390,16 +395,24 @@ class ONNXInferenceEngine:
                 self._record("unavailable")
                 raise RuntimeError("Model is unavailable after startup")
 
+            if self._pending is not None and not self._pending.done():
+                self._record("busy")
+                raise InferenceBusy("Previous inference is still running")
+
             self._frame_counter += 1
             frame_id = self._frame_counter
             height, width = image.shape[:2]
             started = time.perf_counter()
+            future = None
             try:
                 blob, transform = self.preprocess(image)
                 future = self._executor.submit(self._run_session, blob)
+                self._pending = future
                 raw_output = future.result(timeout=self.timeout_s)
                 detections = self.postprocess(raw_output[0], transform)
             except FuturesTimeout as exc:
+                if future is not None:
+                    future.cancel()  # Cannot interrupt a running native ORT call.
                 self._record("timeout")
                 raise InferenceTimeout(f"Inference exceeded {self.timeout_s}s") from exc
             except Exception:
@@ -454,7 +467,7 @@ class ONNXInferenceEngine:
 
     def close(self) -> None:
         self.mark_unavailable()
-        self._executor.shutdown(wait=False)
+        self._executor.shutdown(wait=False, cancel_futures=True)
 
 
 def run_camera_loop(engine: ONNXInferenceEngine, source, headless: bool = False) -> None:
