@@ -30,6 +30,7 @@ EdgeAI-Sentinel/
 ├── data/                         # Synthetic labels; images are generated
 ├── models/                       # Runtime mount point (weights are not committed)
 ├── monitoring/prometheus/        # Scrape config and alert rules
+├── monitoring/alertmanager/      # Severity routing to placeholder receivers
 ├── monitoring/grafana/           # Provisioned datasource and dashboard
 ├── orchestration/docker/         # Edge image and monitoring compose
 ├── orchestration/ansible/        # One-device deploy playbook
@@ -113,7 +114,7 @@ export GRAFANA_ADMIN_PASSWORD='choose-a-local-password'
 docker compose -f orchestration/docker/docker-compose.monitoring.yml up -d
 ```
 
-Compose exits if `GRAFANA_ADMIN_PASSWORD` is unset. The default stack does not require `API_TOKEN`. Grafana is `http://127.0.0.1:3000`. Alertmanager routing is not configured. Prometheus, Grafana, and the optional API model bind mounts use `:ro,z` so SELinux hosts can read repository files; Docker ignores `:z` without SELinux.
+Compose exits if `GRAFANA_ADMIN_PASSWORD` is unset. The default stack does not require `API_TOKEN`. Grafana is `http://127.0.0.1:3000`. Alertmanager is `http://127.0.0.1:9093` and routes `critical` / `warning` severities to localhost webhook placeholders with no credentials; replace those URLs in a private overlay before production. Prometheus, Alertmanager, Grafana, and the optional API model bind mounts use `:ro,z` so SELinux hosts can read repository files; Docker ignores `:z` without SELinux.
 
 Optional API sidecar (`--profile with-api`) still rejects inference when `API_TOKEN` is empty; set a non-empty token in the environment. No token is committed.
 

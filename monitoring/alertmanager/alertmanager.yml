@@ -1,0 +1,45 @@
+# Local Alertmanager routing for the Sentinel monitoring stack.
+#
+# Receivers are loopback webhook placeholders with no credentials so the
+# compose stack can start. Nothing in this repository listens on :5001;
+# Alertmanager will log delivery failures until an operator replaces the
+# URLs in a private, gitignored overlay. Do not commit SMTP passwords,
+# Slack tokens, PagerDuty keys, or other receiver secrets.
+
+global:
+  resolve_timeout: 5m
+
+route:
+  receiver: default-placeholder
+  group_by: [alertname, severity, instance]
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 12h
+  routes:
+    - matchers:
+        - severity="critical"
+      receiver: critical-placeholder
+    - matchers:
+        - severity="warning"
+      receiver: warning-placeholder
+
+inhibit_rules:
+  - source_matchers:
+      - severity="critical"
+    target_matchers:
+      - severity="warning"
+    equal: [alertname, instance]
+
+receivers:
+  - name: default-placeholder
+    webhook_configs:
+      - url: http://127.0.0.1:5001/sentinel-alerts/default
+        send_resolved: true
+  - name: critical-placeholder
+    webhook_configs:
+      - url: http://127.0.0.1:5001/sentinel-alerts/critical
+        send_resolved: true
+  - name: warning-placeholder
+    webhook_configs:
+      - url: http://127.0.0.1:5001/sentinel-alerts/warning
+        send_resolved: true

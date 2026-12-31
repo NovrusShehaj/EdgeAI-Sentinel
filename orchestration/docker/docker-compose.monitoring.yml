@@ -1,7 +1,8 @@
 # EdgeAI Sentinel — local monitoring stack.
 #
 # The default profile requires GRAFANA_ADMIN_PASSWORD and fails closed if
-# it is absent. Grafana, Prometheus, and node-exporter bind to localhost.
+# it is absent. Grafana, Prometheus, Alertmanager, and node-exporter bind
+# to localhost.
 #
 #   export GRAFANA_ADMIN_PASSWORD='...'
 #   docker compose -f orchestration/docker/docker-compose.monitoring.yml up -d
@@ -19,7 +20,9 @@
 # when SELinux is not enabled. Do not add :z to node-exporter host-namespace
 # mounts (/proc, /sys, /).
 #
-# Alertmanager routing is not configured. Alerts are visible in Prometheus only.
+# Alertmanager is included. Severity routes (critical, warning) go to
+# localhost webhook placeholders with no credentials. Replace those URLs
+# in a private overlay before production.
 
 services:
   prometheus:
@@ -38,6 +41,25 @@ services:
       - "--storage.tsdb.retention.time=30d"
       - "--web.console.libraries=/usr/share/prometheus/console_libraries"
       - "--web.console.templates=/usr/share/prometheus/consoles"
+    depends_on:
+      - alertmanager
+    restart: unless-stopped
+    networks:
+      - sentinel-monitoring
+
+  alertmanager:
+    image: prom/alertmanager:v0.27.0
+    container_name: sentinel-alertmanager
+    volumes:
+      - ../../monitoring/alertmanager:/etc/alertmanager:ro,z
+      - alertmanager_data:/alertmanager
+    ports:
+      - "127.0.0.1:9093:9093"
+    command:
+      - "--config.file=/etc/alertmanager/alertmanager.yml"
+      - "--storage.path=/alertmanager"
+      - "--web.listen-address=:9093"
+      - "--cluster.listen-address="
     restart: unless-stopped
     networks:
       - sentinel-monitoring
@@ -102,6 +124,7 @@ services:
 volumes:
   prometheus_data:
   grafana_data:
+  alertmanager_data:
 
 networks:
   sentinel-monitoring:

@@ -17,6 +17,42 @@ K8S = ROOT / "orchestration" / "kubernetes" / "edge-daemonset.yml"
 ANSIBLE = ROOT / "orchestration" / "ansible" / "deploy_edge.yml"
 PROM = ROOT / "monitoring" / "prometheus" / "prometheus.yml"
 ALERTS = ROOT / "monitoring" / "prometheus" / "alert_rules.yml"
+ALERTMANAGER = ROOT / "monitoring" / "alertmanager" / "alertmanager.yml"
+
+FORBIDDEN_RECEIVER_KEYS = {
+    "discord_configs",
+    "email_configs",
+    "incidentio_configs",
+    "jira_configs",
+    "mattermost_configs",
+    "msteams_configs",
+    "msteamsv2_configs",
+    "opsgenie_configs",
+    "pagerduty_configs",
+    "pushover_configs",
+    "rocketchat_configs",
+    "slack_configs",
+    "sns_configs",
+    "telegram_configs",
+    "victorops_configs",
+    "webex_configs",
+    "wechat_configs",
+}
+
+FORBIDDEN_SECRET_KEYS = {
+    "api_key",
+    "auth_password",
+    "auth_secret",
+    "bearer_token",
+    "bot_token",
+    "credentials",
+    "password",
+    "routing_key",
+    "service_key",
+    "smtp_auth_password",
+    "smtp_auth_secret",
+    "token",
+}
 
 
 def test_dockerfile_does_not_copy_models_tree():
@@ -34,11 +70,15 @@ def test_compose_has_no_default_grafana_password():
     assert "GRAFANA_ADMIN_PASSWORD" in text
     assert "127.0.0.1:3000:3000" in text
     assert "127.0.0.1:9090:9090" in text
+    assert "127.0.0.1:9093:9093" in text
+    assert "sentinel-alertmanager" in text
+    assert "prom/alertmanager:" in text
 
 
 def test_compose_bind_mounts_use_shared_selinux_relabel():
     text = COMPOSE.read_text()
     assert "../../monitoring/prometheus:/etc/prometheus:ro,z" in text
+    assert "../../monitoring/alertmanager:/etc/alertmanager:ro,z" in text
     assert "../../monitoring/grafana:/etc/grafana/provisioning:ro,z" in text
     assert "${SENTINEL_MODEL_DIR:-../../models}:/app/models:ro,z" in text
     assert "- /proc:/host/proc:ro" in text
@@ -48,6 +88,7 @@ def test_compose_bind_mounts_use_shared_selinux_relabel():
     assert "/host/sys:ro,z" not in text
     assert "/rootfs:ro,z" not in text
     assert ":/etc/prometheus:ro\n" not in text
+    assert ":/etc/alertmanager:ro\n" not in text
     assert ":/etc/grafana/provisioning:ro\n" not in text
     assert ":/app/models:ro\n" not in text
 
@@ -122,14 +163,23 @@ def test_compose_config_default_stack_needs_only_grafana_password():
     )
     assert result.returncode == 0, result.stderr
     assert "sentinel-grafana" in result.stdout
+    assert "sentinel-alertmanager" in result.stdout
     assert "sentinel-api" not in result.stdout
     rendered = yaml.safe_load(result.stdout)
     prometheus = _bind_volume(rendered["services"]["prometheus"], "/etc/prometheus")
+    alertmanager = _bind_volume(rendered["services"]["alertmanager"], "/etc/alertmanager")
     grafana = _bind_volume(rendered["services"]["grafana"], "/etc/grafana/provisioning")
     assert prometheus.get("read_only") is True
+    assert alertmanager.get("read_only") is True
     assert grafana.get("read_only") is True
     assert prometheus.get("bind", {}).get("selinux") == "z"
+    assert alertmanager.get("bind", {}).get("selinux") == "z"
     assert grafana.get("bind", {}).get("selinux") == "z"
+    published = rendered["services"]["alertmanager"]["ports"][0]
+    assert str(published.get("published", "")) == "9093" or published.get("published") == 9093
+    host_ip = published.get("host_ip") or published.get("published_ip")
+    if host_ip:
+        assert host_ip == "127.0.0.1"
     proc = _bind_volume(rendered["services"]["node-exporter"], "/host/proc")
     assert proc.get("read_only") is True
     assert proc.get("bind", {}).get("selinux") in {None, ""}
@@ -194,6 +244,22 @@ def test_ansible_has_no_curl_pipe_and_fails_closed_on_image():
     assert '{{ model_dir }}:/app/models:ro"' not in text
 
 
+def _walk_mapping_keys(node):
+    if isinstance(node, dict):
+        for key, value in node.items():
+            yield str(key), value
+            yield from _walk_mapping_keys(value)
+    elif isinstance(node, list):
+        for item in node:
+            yield from _walk_mapping_keys(item)
+
+
+def _iter_routes(route: dict):
+    yield route
+    for child in route.get("routes") or []:
+        yield from _iter_routes(child)
+
+
 def test_prometheus_rules_exist():
     assert ALERTS.is_file()
     alerts = yaml.safe_load(ALERTS.read_text())
@@ -204,6 +270,52 @@ def test_prometheus_rules_exist():
     prom = PROM.read_text()
     assert "alert_rules.yml" in prom
     assert "sentinel-api:8080" in prom or "sentinel_edge" in prom
+    assert "alertmanager:9093" in prom
+    assert "targets: []" not in prom
+    assert "not_configured" not in prom
+
+
+def test_alertmanager_routes_severities_to_placeholder_receivers():
+    assert ALERTMANAGER.is_file()
+    config = yaml.safe_load(ALERTMANAGER.read_text())
+    receivers = {item["name"]: item for item in config["receivers"]}
+    assert "default-placeholder" in receivers
+    assert "critical-placeholder" in receivers
+    assert "warning-placeholder" in receivers
+
+    root = config["route"]
+    assert root["receiver"] == "default-placeholder"
+    severity_to_receiver = {}
+    for route in _iter_routes(root):
+        for matcher in route.get("matchers") or []:
+            if "severity=" in matcher:
+                severity = matcher.split("=", 1)[1].strip().strip('"')
+                severity_to_receiver[severity] = route["receiver"]
+    assert severity_to_receiver["critical"] == "critical-placeholder"
+    assert severity_to_receiver["warning"] == "warning-placeholder"
+
+    alert_severities = {
+        rule["labels"]["severity"]
+        for group in yaml.safe_load(ALERTS.read_text())["groups"]
+        for rule in group["rules"]
+    }
+    assert alert_severities <= set(severity_to_receiver) | {"info"}
+    for severity in alert_severities:
+        assert severity in severity_to_receiver
+
+    for key, value in _walk_mapping_keys(config):
+        assert key not in FORBIDDEN_RECEIVER_KEYS
+        assert key not in FORBIDDEN_SECRET_KEYS
+        if key == "url":
+            assert isinstance(value, str)
+            assert value.startswith("http://127.0.0.1:")
+            assert "@" not in value
+
+    for receiver in config["receivers"]:
+        extra_keys = set(receiver) - {"name", "webhook_configs"}
+        assert extra_keys == set()
+        for webhook in receiver.get("webhook_configs") or []:
+            assert set(webhook) <= {"url", "send_resolved"}
 
 
 def test_ci_workflow_is_in_github_path():

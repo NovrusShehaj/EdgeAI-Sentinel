@@ -26,7 +26,7 @@ Useful series:
 
 ## Alerts
 
-`monitoring/prometheus/alert_rules.yml` defines scrape-down, readiness failure, and high p95 latency. Alertmanager targets are empty; routing is not configured.
+`monitoring/prometheus/alert_rules.yml` defines scrape-down, readiness failure, and high p95 latency. Prometheus sends those alerts to the compose Alertmanager service (`alertmanager:9093`, UI on `http://127.0.0.1:9093`). `monitoring/alertmanager/alertmanager.yml` routes `severity=critical` and `severity=warning` to named webhook placeholders on `127.0.0.1:5001`. Those URLs are not an on-call path and carry no credentials. Replace them in a gitignored overlay before production; do not commit SMTP passwords, Slack tokens, or PagerDuty keys.
 
 ## Common failures
 
